@@ -12,6 +12,33 @@ It sits between two things that already exist and does the part neither of them 
 
 Aegis never cordons a node, uncordons a node, or resets a GPU. It consumes node conditions and keeps jobs off unhealthy nodes; repairing them is NVSentinel's job.
 
+## Architecture
+
+```mermaid
+flowchart TB
+    signals["Failure signals<br/>worker exits, stalls,<br/>node health"] --> reconciler
+    subgraph aegis["Aegis controller"]
+        reconciler["Reconciler<br/>recovery state machine"]
+        catalog["Checkpoint catalog<br/>what is still reachable"]
+        planner["Recovery planner<br/>cheapest way to resume"]
+        reconciler --> catalog --> planner
+        reconciler <--> db[("State store<br/>lease, action ledger,<br/>incidents")]
+    end
+    planner -->|"plan and placement"| backend["Execution backend<br/>local or Kubernetes"]
+    backend --> training["DDP training job<br/>restore, verify, resume"]
+    training -->|"save and restore"| tiers[("Checkpoint tiers<br/>local, peer, durable")]
+    tiers -->|"survey"| catalog
+
+    classDef own fill:#dbeafe,stroke:#2563eb,color:#0f172a
+    classDef other fill:#f1f5f9,stroke:#64748b,color:#0f172a
+    class reconciler,catalog,planner,db,training own
+    class signals,backend,tiers other
+    style aegis fill:transparent,stroke:#2563eb
+```
+
+Blue is what this repo implements. The job reports progress and a restore report
+back to the reconciler, which only then calls a recovery verified.
+
 ## Quickstart
 
 Requires Python 3.13 and [uv](https://docs.astral.sh/uv/). No cluster, no database, no GPU.
@@ -126,15 +153,19 @@ Only after a `restored` report, new training steps, and a freshly committed chec
 
 ### The state machine survives its own controller
 
-```
-PENDING ──launch──> RUNNING ──signals──> SUSPECT ──correlation window──> RECOVERING
-                       ^                    │                                │ survey, plan,
-                       │                    └──progress resumed──> RUNNING   │ place, launch
-                       └──restored + steps + new checkpoint── VERIFYING <────┘
-                                                              │
-                                     attempt limit / deadline │
-                                                              v
-                                                          EXHAUSTED
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING
+    PENDING --> RUNNING: launch
+    RUNNING --> SUSPECT: failure signals
+    SUSPECT --> RUNNING: progress resumed
+    SUSPECT --> RECOVERING: correlation window ends
+    RECOVERING --> VERIFYING: survey, plan, place, launch
+    VERIFYING --> RUNNING: restored, new steps, new checkpoint
+    VERIFYING --> SUSPECT: verification failed
+    SUSPECT --> EXHAUSTED: attempt limit
+    RECOVERING --> EXHAUSTED: deadline or nothing recoverable
+    RUNNING --> SUCCEEDED: training done
 ```
 
 One `tick()` is a complete, idempotent step for one job, and everything it depends on is in the database:
